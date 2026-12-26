@@ -52,6 +52,160 @@ def test_project_onnx_takes_precedence_over_pretrained_model(monkeypatch, tmp_pa
     assert not app_mod._use_pretrained_brats_model()
 
 
+def test_mpr_plot_uses_correct_volume_axes_without_layout_images(monkeypatch):
+    volume = np.arange(8 * 10 * 12, dtype=np.float32).reshape(8, 10, 12)
+    segmentation = np.arange(volume.size, dtype=np.int16).reshape(volume.shape)
+    confidence = np.arange(volume.size, dtype=np.float32).reshape(volume.shape)
+    captured = []
+
+    def capture_slice(
+        scan_slice, pred_slice, opacity, show_classes, confidence_slice,
+        confidence_cutoff,
+    ):
+        captured.append((
+            scan_slice.copy(), pred_slice.copy(), confidence_slice,
+            confidence_cutoff,
+        ))
+        return np.zeros((*scan_slice.shape, 3), dtype=np.uint8)
+
+    monkeypatch.setattr(app_mod, "_overlay_segmentation", capture_slice)
+    fig = app_mod._build_mpr_plot(
+        volume, segmentation, axial_idx=1000, sagittal_idx=-4,
+        coronal_idx=1000, confidence_map=confidence,
+    )
+
+    assert [trace.type for trace in fig.data] == ["image", "image", "image"]
+    assert [trace.name for trace in fig.data] == ["Axial", "Sagittal", "Coronal"]
+    assert len(fig.layout.images) == 0
+    assert [annotation.text for annotation in fig.layout.annotations] == [
+        "Axial", "Sagittal", "Coronal",
+    ]
+    expected_slices = [
+        (volume[:, :, -1], segmentation[:, :, -1], confidence[:, :, -1]),
+        (volume[0, :, :], segmentation[0, :, :], confidence[0, :, :]),
+        (volume[:, -1, :], segmentation[:, -1, :], confidence[:, -1, :]),
+    ]
+    for actual, expected in zip(captured, expected_slices):
+        for actual_array, expected_array in zip(actual[:3], expected):
+            assert np.array_equal(actual_array, expected_array)
+        assert actual[3] == app_mod._support_decile_cutoff(
+            segmentation, confidence
+        )
+    assert "lowest-support decile" in fig.layout.title.text
+
+
+def test_overlay_marks_only_the_case_lowest_support_decile():
+    scan = np.zeros((10, 10), dtype=np.float32)
+    segmentation = np.ones((10, 10), dtype=np.uint8)
+    confidence = np.arange(100, dtype=np.float32).reshape(10, 10) / 100
+    cutoff = app_mod._support_decile_cutoff(segmentation, confidence)
+
+    baseline = app_mod._overlay_segmentation(scan, segmentation)
+    overlay = app_mod._overlay_segmentation(
+        scan,
+        segmentation,
+        confidence_slice=confidence,
+        confidence_cutoff=cutoff,
+    )
+
+    changed = np.any(overlay != baseline, axis=-1)
+    assert cutoff == np.percentile(confidence, 10)
+    assert changed.sum() == 10
+
+
+def test_axial_diameters_match_synthetic_ellipsoid_with_anisotropic_spacing():
+    spacing = (0.7, 0.8, 2.0)
+    segmentation = np.zeros((61, 41, 3), dtype=np.uint8)
+    x, y = np.ogrid[:61, :41]
+    ellipse = (
+        ((x - 30) * spacing[0] / 14) ** 2
+        + ((y - 20) * spacing[1] / 8) ** 2
+    ) <= 1
+    segmentation[:, :, 1][ellipse] = 1
+
+    measurements = app_mod._measure_axial_structures(segmentation, spacing)
+    necrotic = measurements["Necrotic Core"]
+
+    assert necrotic is not None
+    assert necrotic.slice_index == 1
+    assert abs(necrotic.max_diameter_mm - 28.0) < 1.0
+    assert abs(necrotic.perpendicular_diameter_mm - 16.0) < 1.0
+    assert measurements["Enhancing Tumor"] is None
+    assert measurements["Total Whole Tumor"] is not None
+
+
+def test_mpr_plot_draws_measurements_on_matching_axial_slice(monkeypatch):
+    volume = np.zeros((5, 6, 4), dtype=np.float32)
+    segmentation = np.zeros_like(volume, dtype=np.uint8)
+    measurement = app_mod.AxialDiameter(
+        slice_index=2,
+        max_diameter_mm=20.0,
+        perpendicular_diameter_mm=10.0,
+        major_line=((1.0, 2.0), (4.0, 2.0)),
+        perpendicular_line=((2.5, 1.0), (2.5, 3.0)),
+    )
+    monkeypatch.setattr(
+        app_mod,
+        "_overlay_segmentation",
+        lambda scan_slice, pred_slice, *args: np.zeros(
+            (*scan_slice.shape, 3), dtype=np.uint8
+        ),
+    )
+
+    measured_slice = app_mod._build_mpr_plot(
+        volume, segmentation, 2, 0, 0,
+        axial_diameters={"Necrotic Core": measurement},
+    )
+    other_slice = app_mod._build_mpr_plot(
+        volume, segmentation, 1, 0, 0,
+        axial_diameters={"Necrotic Core": measurement},
+    )
+
+    assert [trace.type for trace in measured_slice.data] == [
+        "image", "image", "image", "scatter", "scatter",
+    ]
+    assert any(
+        "20.0 × 10.0 mm" == annotation.text
+        for annotation in measured_slice.layout.annotations
+    )
+    assert [trace.type for trace in other_slice.data] == [
+        "image", "image", "image",
+    ]
+
+
+def test_mpr_cache_casts_arrays_and_expires_and_caps_entries(monkeypatch):
+    monkeypatch.setattr(app_mod, "_MPR_CACHE", {})
+    monkeypatch.setattr(app_mod, "_MPR_ORDER", [])
+    monkeypatch.setattr(app_mod, "_MPR_CREATED_AT", {})
+    now = [0.0]
+    monkeypatch.setattr(app_mod.time, "monotonic", lambda: now[0])
+
+    scan = np.ones((2, 3, 4), dtype=np.float32)
+    segmentation = np.ones((2, 3, 4), dtype=np.int16)
+    confidence = np.arange(24, dtype=np.float32).reshape(2, 3, 4) / 24
+    app_mod.put_mpr_arrays("expired", scan, segmentation, confidence)
+    (
+        cached_scan, cached_segmentation, cached_confidence, cutoff,
+        cached_diameters,
+    ) = \
+        app_mod.get_mpr_arrays("expired")
+    assert cached_scan.dtype == np.float16
+    assert cached_segmentation.dtype == np.uint8
+    assert cached_confidence.dtype == np.float32
+    assert cutoff == app_mod._support_decile_cutoff(segmentation, confidence)
+    assert cached_diameters is None
+
+    now[0] = 15 * 60
+    app_mod.put_mpr_arrays("one", scan, segmentation)
+    app_mod.put_mpr_arrays("two", scan, segmentation)
+    app_mod.put_mpr_arrays("three", scan, segmentation)
+    app_mod.put_mpr_arrays("four", scan, segmentation)
+
+    assert app_mod.get_mpr_arrays("expired") is None
+    assert app_mod.get_mpr_arrays("one") is None
+    assert app_mod._MPR_ORDER == ["two", "three", "four"]
+
+
 def test_compute_volumes_uses_original_spacing_exact():
     """Volumes must equal count * orig_spacing / 1000 (no 128^3 factor)."""
     spacing = (1.0, 1.0, 1.0)
@@ -185,6 +339,8 @@ def test_metrics_markdown_includes_source_and_warning():
     assert "Model health" in md, md
     md2 = app_mod._build_metrics_markdown(vols)
     assert "Segmentation source" not in md2
+    assert "| max axial diameter (mm) |" in md2
+    assert "—" in md2
     print("PASS: test_metrics_markdown_includes_source_and_warning")
 
 

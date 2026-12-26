@@ -19,14 +19,17 @@ from __future__ import annotations
 
 import os
 import re
+import time
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import gradio as gr
 import nibabel as nib
 import numpy as np
 import plotly.graph_objects as go
 from scipy.ndimage import gaussian_filter, zoom
+from scipy.spatial import ConvexHull
 from skimage import measure
 
 from src.anonymize import anonymize_dicom_zip
@@ -258,20 +261,118 @@ def _compute_volumes(
     return volumes
 
 
+@dataclass(frozen=True)
+class AxialDiameter:
+    slice_index: int
+    max_diameter_mm: float
+    perpendicular_diameter_mm: float
+    major_line: tuple[tuple[float, float], tuple[float, float]]
+    perpendicular_line: tuple[tuple[float, float], tuple[float, float]]
+
+
+def _measure_axial_structures(
+    pred_orig: np.ndarray,
+    spacing_mm: tuple[float, float, float],
+) -> dict[str, AxialDiameter | None]:
+    """Measure each structure on its largest axial cross-section."""
+    spacing = np.asarray(spacing_mm, dtype=np.float64)
+    structures = {
+        "Necrotic Core": pred_orig == 1,
+        "Peritumoral Edema": pred_orig == 2,
+        "Enhancing Tumor": np.isin(pred_orig, (3, 4)),
+        "Total Whole Tumor": np.isin(pred_orig, (1, 2, 3, 4)),
+    }
+    measurements: dict[str, AxialDiameter | None] = {}
+    for name, structure_mask in structures.items():
+        areas = np.count_nonzero(structure_mask, axis=(0, 1))
+        if not np.any(areas):
+            measurements[name] = None
+            continue
+
+        slice_index = int(np.argmax(areas))
+        points_mm = np.argwhere(structure_mask[:, :, slice_index]).astype(
+            np.float64
+        ) * spacing[:2]
+        centroid_mm = points_mm.mean(axis=0)
+        centered = points_mm - centroid_mm
+        hull_points = (
+            points_mm[ConvexHull(points_mm).vertices]
+            if len(points_mm) >= 3 and np.linalg.matrix_rank(centered) == 2
+            else points_mm
+        )
+
+        max_distance_squared = -1.0
+        major_vector = np.array([1.0, 0.0])
+        for point_index in range(len(hull_points) - 1):
+            differences = hull_points[point_index + 1:] - hull_points[point_index]
+            distances_squared = np.einsum(
+                "ij,ij->i", differences, differences
+            )
+            if distances_squared.size:
+                farthest = int(np.argmax(distances_squared))
+                if distances_squared[farthest] > max_distance_squared:
+                    max_distance_squared = float(distances_squared[farthest])
+                    major_vector = differences[farthest]
+
+        max_diameter_mm = float(np.sqrt(max(0.0, max_distance_squared)))
+        major_axis = major_vector / (np.linalg.norm(major_vector) or 1.0)
+        perpendicular_axis = np.array([-major_axis[1], major_axis[0]])
+        perpendicular_projection = centered @ perpendicular_axis
+        perpendicular_diameter_mm = float(np.ptp(perpendicular_projection))
+
+        def image_point(point_mm: np.ndarray) -> tuple[float, float]:
+            return (
+                float(point_mm[1] / spacing[1]),
+                float(point_mm[0] / spacing[0]),
+            )
+
+        major_half = major_axis * (max_diameter_mm / 2)
+        perpendicular_half = perpendicular_axis * (perpendicular_diameter_mm / 2)
+        measurements[name] = AxialDiameter(
+            slice_index=slice_index,
+            max_diameter_mm=max_diameter_mm,
+            perpendicular_diameter_mm=perpendicular_diameter_mm,
+            major_line=(
+                image_point(centroid_mm - major_half),
+                image_point(centroid_mm + major_half),
+            ),
+            perpendicular_line=(
+                image_point(centroid_mm - perpendicular_half),
+                image_point(centroid_mm + perpendicular_half),
+            ),
+        )
+    return measurements
+
+
 def _build_metrics_markdown(volumes: dict[str, float],
                             flag: str = "",
                             source: str = "",
-                            model_warning: str = "") -> str:
+                            model_warning: str = "",
+                            axial_diameters: dict[str, AxialDiameter | None] | None = None
+                            ) -> str:
     """Render the volumetric metrics as a clinical Markdown summary."""
     lines = [
         "### Volumetric analysis",
         "",
-        "| Structure | Volume (cm³) |",
-        "|-----------|-------------:|",
+        "| Structure | Volume (cm³) | max axial diameter (mm) |",
+        "|-----------|-------------:|------------------------:|",
     ]
     for name in ("Necrotic Core", "Peritumoral Edema", "Enhancing Tumor"):
-        lines.append(f"| {name} | {volumes[name]:.2f} |")
-    lines.append(f"| **Total Whole Tumor** | **{volumes['Total Whole Tumor']:.2f}** |")
+        measurement = None if axial_diameters is None else axial_diameters.get(name)
+        diameter = "—" if measurement is None else f"{measurement.max_diameter_mm:.1f}"
+        lines.append(f"| {name} | {volumes[name]:.2f} | {diameter} |")
+    whole_measurement = (
+        None if axial_diameters is None
+        else axial_diameters.get("Total Whole Tumor")
+    )
+    whole_diameter = (
+        "—" if whole_measurement is None
+        else f"{whole_measurement.max_diameter_mm:.1f}"
+    )
+    lines.append(
+        f"| **Total Whole Tumor** | **{volumes['Total Whole Tumor']:.2f}** "
+        f"| **{whole_diameter}** |"
+    )
     lines.append("")
     lines.append(
         "> Volumes computed from original voxel spacing (mm³) mapped to "
@@ -688,6 +789,7 @@ def _overlay_segmentation(
     opacity: float = 0.8,
     show_classes: list[int] | None = None,
     confidence_slice: np.ndarray | None = None,
+    confidence_cutoff: float | None = None,
 ) -> np.ndarray:
     """Blend segmentation and optional lower-support cues onto an MRI slice."""
     if show_classes is None:
@@ -715,8 +817,8 @@ def _overlay_segmentation(
 
     # Amber is reserved for tumour voxels with lower model support. It is a
     # review cue, not an uncertainty-calibrated diagnosis.
-    if confidence_slice is not None:
-        low_support = (pred_slice > 0) & (confidence_slice < 0.70)
+    if confidence_slice is not None and confidence_cutoff is not None:
+        low_support = (pred_slice > 0) & (confidence_slice < confidence_cutoff)
         if low_support.any():
             amber = np.array([245, 158, 11], dtype=float) / 255
             alpha = 0.72
@@ -724,6 +826,79 @@ def _overlay_segmentation(
                                 + alpha * amber)
 
     return np.clip(rgb * 255, 0, 255).astype(np.uint8)
+
+
+def _support_decile_cutoff(
+    pred: np.ndarray, confidence_map: np.ndarray | None
+) -> float | None:
+    if confidence_map is None:
+        return None
+    tumour_confidence = confidence_map[pred > 0]
+    if not tumour_confidence.size:
+        return None
+    return float(np.percentile(tumour_confidence, 10))
+
+
+_MPR_CACHE: dict[
+    str,
+    tuple[
+        np.ndarray, np.ndarray, np.ndarray | None, float | None,
+        dict[str, AxialDiameter | None] | None,
+    ],
+] = {}
+_MPR_ORDER: list[str] = []
+_MPR_CREATED_AT: dict[str, float] = {}
+
+
+def put_mpr_arrays(
+    token: str,
+    scan_volume: np.ndarray,
+    pred_orig: np.ndarray,
+    confidence_map: np.ndarray | None = None,
+    confidence_cutoff: float | None = None,
+    axial_diameters: dict[str, AxialDiameter | None] | None = None,
+) -> None:
+    now = time.monotonic()
+    expired = [
+        cached_token
+        for cached_token, created_at in _MPR_CREATED_AT.items()
+        if now - created_at >= 15 * 60
+    ]
+    for cached_token in expired:
+        _MPR_CACHE.pop(cached_token, None)
+        _MPR_CREATED_AT.pop(cached_token, None)
+        if cached_token in _MPR_ORDER:
+            _MPR_ORDER.remove(cached_token)
+
+    if token in _MPR_CACHE:
+        _MPR_CACHE.pop(token)
+        _MPR_CREATED_AT.pop(token, None)
+        _MPR_ORDER.remove(token)
+    if len(_MPR_ORDER) >= 3:
+        oldest = _MPR_ORDER.pop(0)
+        _MPR_CACHE.pop(oldest, None)
+        _MPR_CREATED_AT.pop(oldest, None)
+
+    if confidence_cutoff is None:
+        confidence_cutoff = _support_decile_cutoff(pred_orig, confidence_map)
+    _MPR_CACHE[token] = (
+        scan_volume.astype(np.float16),
+        pred_orig.astype(np.uint8),
+        None if confidence_map is None else confidence_map.astype(np.float32),
+        confidence_cutoff,
+        axial_diameters,
+    )
+    _MPR_CREATED_AT[token] = now
+    _MPR_ORDER.append(token)
+
+
+def get_mpr_arrays(
+    token: str,
+) -> tuple[
+    np.ndarray, np.ndarray, np.ndarray | None, float | None,
+    dict[str, AxialDiameter | None] | None,
+] | None:
+    return _MPR_CACHE.get(token)
 
 
 def _build_mpr_plot(
@@ -735,32 +910,41 @@ def _build_mpr_plot(
     opacity: float = 0.8,
     show_classes: list[int] | None = None,
     confidence_map: np.ndarray | None = None,
+    confidence_cutoff: float | None = None,
+    axial_diameters: dict[str, AxialDiameter | None] | None = None,
 ) -> go.Figure:
     """Build a 3-panel MPR viewer with segmentation overlays.
 
     Args:
         scan_volume: Original FLAIR (or T1ce) volume for the background.
-        pred_orig: (D, H, W) class map in original space.
+        pred_orig: (X, Y, Z) class map in original space.
         axial_idx / sagittal_idx / coronal_idx: Slice indices.
 
     Returns:
         A Plotly figure with three heatmap subplots.
     """
-    D, H, W = pred_orig.shape
+    X, Y, Z = pred_orig.shape
 
-    axial_idx = int(np.clip(axial_idx, 0, D - 1))
-    sagittal_idx = int(np.clip(sagittal_idx, 0, W - 1))
-    coronal_idx = int(np.clip(coronal_idx, 0, H - 1))
+    axial_idx = int(np.clip(axial_idx, 0, Z - 1))
+    sagittal_idx = int(np.clip(sagittal_idx, 0, X - 1))
+    coronal_idx = int(np.clip(coronal_idx, 0, Y - 1))
+    if confidence_cutoff is None:
+        confidence_cutoff = _support_decile_cutoff(pred_orig, confidence_map)
 
-    axial = _overlay_segmentation(scan_volume[axial_idx], pred_orig[axial_idx],
+    axial = _overlay_segmentation(scan_volume[:, :, axial_idx],
+                                  pred_orig[:, :, axial_idx],
                                   opacity, show_classes,
-                                  None if confidence_map is None else confidence_map[axial_idx])
-    sagittal = _overlay_segmentation(scan_volume[:, :, sagittal_idx], pred_orig[:, :, sagittal_idx],
+                                  None if confidence_map is None else confidence_map[:, :, axial_idx],
+                                  confidence_cutoff)
+    sagittal = _overlay_segmentation(scan_volume[sagittal_idx, :, :],
+                                     pred_orig[sagittal_idx, :, :],
                                      opacity, show_classes,
-                                     None if confidence_map is None else confidence_map[:, :, sagittal_idx])
+                                     None if confidence_map is None else confidence_map[sagittal_idx, :, :],
+                                     confidence_cutoff)
     coronal = _overlay_segmentation(scan_volume[:, coronal_idx, :], pred_orig[:, coronal_idx, :],
                                     opacity, show_classes,
-                                    None if confidence_map is None else confidence_map[:, coronal_idx, :])
+                                    None if confidence_map is None else confidence_map[:, coronal_idx, :],
+                                    confidence_cutoff)
 
     fig = go.Figure()
     fig.add_trace(go.Image(z=axial, name="Axial", xaxis="x", yaxis="y", hoverinfo="skip"))
@@ -768,7 +952,7 @@ def _build_mpr_plot(
     fig.add_trace(go.Image(z=coronal, name="Coronal", xaxis="x3", yaxis="y3", hoverinfo="skip"))
 
     fig.update_layout(
-        title=("Multi-Planar Reconstruction — tumour overlay; amber = lower model support"
+        title=("Multi-Planar Reconstruction — tumour overlay; amber = lowest-support decile"
                if confidence_map is not None
                else "Multi-Planar Reconstruction (MPR) — Segmentation Overlay"),
         paper_bgcolor="#050505",
@@ -787,12 +971,45 @@ def _build_mpr_plot(
             dict(text="Coronal", x=0.84, y=1.05, xref="paper", yref="paper", showarrow=False, font=dict(color="white")),
         ],
     )
+    for measurement in (axial_diameters or {}).values():
+        if measurement is None or measurement.slice_index != axial_idx:
+            continue
+        for endpoints, color in (
+            (measurement.major_line, "#FDE047"),
+            (measurement.perpendicular_line, "#67E8F9"),
+        ):
+            fig.add_trace(go.Scatter(
+                x=[endpoints[0][0], endpoints[1][0]],
+                y=[endpoints[0][1], endpoints[1][1]],
+                mode="lines",
+                line=dict(color=color, width=2),
+                hoverinfo="skip",
+                showlegend=False,
+                xaxis="x",
+                yaxis="y",
+            ))
+        midpoint = (
+            (measurement.major_line[0][0] + measurement.major_line[1][0]) / 2,
+            (measurement.major_line[0][1] + measurement.major_line[1][1]) / 2,
+        )
+        fig.add_annotation(
+            x=midpoint[0],
+            y=midpoint[1],
+            xref="x",
+            yref="y",
+            text=(f"{measurement.max_diameter_mm:.1f} × "
+                  f"{measurement.perpendicular_diameter_mm:.1f} mm"),
+            showarrow=False,
+            font=dict(color="white", size=10),
+            bgcolor="rgba(0,0,0,0.75)",
+        )
     return fig
 
 
 def _snapshot_mpr_pngs(scan_volume: np.ndarray, pred_orig: np.ndarray,
                      out_dir: str,
-                     confidence_map: np.ndarray | None = None) -> list[str]:
+                     confidence_map: np.ndarray | None = None,
+                     confidence_cutoff: float | None = None) -> list[str]:
     """Save axial/sagittal/coronal overlay PNGs for the HTML report."""
     try:
         import matplotlib
@@ -802,19 +1019,24 @@ def _snapshot_mpr_pngs(scan_volume: np.ndarray, pred_orig: np.ndarray,
         return []
     os.makedirs(out_dir, exist_ok=True)
     D, H, W = pred_orig.shape
+    if confidence_cutoff is None:
+        confidence_cutoff = _support_decile_cutoff(pred_orig, confidence_map)
     views = [
         ("axial", _overlay_segmentation(scan_volume[D // 2],
                                         pred_orig[D // 2],
                                         confidence_slice=(None if confidence_map is None
-                                                          else confidence_map[D // 2]))),
+                                                          else confidence_map[D // 2]),
+                                        confidence_cutoff=confidence_cutoff)),
         ("sagittal", _overlay_segmentation(scan_volume[:, :, W // 2],
                                            pred_orig[:, :, W // 2],
                                            confidence_slice=(None if confidence_map is None
-                                                             else confidence_map[:, :, W // 2]))),
+                                                             else confidence_map[:, :, W // 2]),
+                                           confidence_cutoff=confidence_cutoff)),
         ("coronal", _overlay_segmentation(scan_volume[:, H // 2, :],
                                           pred_orig[:, H // 2, :],
                                           confidence_slice=(None if confidence_map is None
-                                                            else confidence_map[:, H // 2, :]))),
+                                                            else confidence_map[:, H // 2, :]),
+                                          confidence_cutoff=confidence_cutoff)),
     ]
     paths = []
     for name, rgb in views:
@@ -1018,7 +1240,9 @@ def _run_pipeline(input_source: str | dict,
                   planning_dwi_path: Optional[str] = None,
                   planning_bval_path: Optional[str] = None,
                   planning_bvec_path: Optional[str] = None,
-                  planning_same_patient_confirmed: bool = False):
+                  planning_same_patient_confirmed: bool = False,
+                  mpr_token: str | None = None,
+                  progress_callback: Callable[[str], None] | None = None):
     """Shared pipeline for NIfTI + DICOM. Returns all UI outputs."""
     import tempfile
     workdir = tempfile.mkdtemp(prefix="brats_out_")
@@ -1029,6 +1253,8 @@ def _run_pipeline(input_source: str | dict,
         use_bratsify = use_bratsify_override
     b_report: Optional[BratsifyReport] = None
     qa_png_path = os.path.join(workdir, "bratsify_qa.png")
+    if progress_callback is not None:
+        progress_callback("preprocessing")
     if use_bratsify:
         b_cfg = BratsifyConfig(qa_path=qa_png_path, qa_modality="t2")
         scans, warnings, b_report = load_unified(
@@ -1042,6 +1268,8 @@ def _run_pipeline(input_source: str | dict,
     tensor, metadata = prepare_for_inference(scans, target_size=TARGET_SIZE)
     confidence_map = None
     modality_support: dict[str, float] | None = None
+    if progress_callback is not None:
+        progress_callback("running the model")
     if _use_pretrained_brats_model():
         # The public model consumes the aligned full-resolution modalities and
         # returns a BraTS label map in that same space. It is used only while
@@ -1059,6 +1287,8 @@ def _run_pipeline(input_source: str | dict,
         pred_orig = _resample_prediction_to_original(pred_128, metadata)
         model_warning = _model_health_warning(pred_128)
         model_name = ONNX_PATH
+    if progress_callback is not None:
+        progress_callback("postprocessing")
     if cleanup_min_vox > 0:
         pred_orig = cleanup_prediction(pred_orig, min_voxels=cleanup_min_vox)
 
@@ -1067,21 +1297,32 @@ def _run_pipeline(input_source: str | dict,
     # must never replace a live prediction.
     scan_volume = scans.volumes.get(bg_modality, scans.volumes["flair"])
     seg_analysis = pred_orig
+    confidence_cutoff = _support_decile_cutoff(seg_analysis, confidence_map)
     seg_source = f"model prediction ({model_name})"
+    if progress_callback is not None:
+        progress_callback("computing volumetry")
     volumes = _compute_volumes(seg_analysis, metadata)
+    axial_diameters = _measure_axial_structures(
+        seg_analysis, metadata["t2"].voxel_spacing_mm
+    )
     flag = tumor_flag(volumes, threshold_cm3=NORMAL_WT_THRESHOLD_CM3)
     metrics_md = _build_metrics_markdown(volumes, flag, source=seg_source,
-                                         model_warning=model_warning)
+                                         model_warning=model_warning,
+                                         axial_diameters=axial_diameters)
     if confidence_map is not None:
         tumor_confidence = confidence_map[seg_analysis > 0]
         mean_confidence = (float(tumor_confidence.mean())
                            if tumor_confidence.size else 0.0)
-        lower_support_fraction = (float(np.mean(tumor_confidence < 0.70))
-                                  if tumor_confidence.size else 0.0)
+        lower_support_fraction = (
+            float(np.mean(tumor_confidence < confidence_cutoff))
+            if tumor_confidence.size and confidence_cutoff is not None else 0.0
+        )
         metrics_md += (
             "\n\n---\n\n### Explainability review\n\n"
             f"**Mean model support within segmented tumour:** {mean_confidence:.0%}. "
             "This is region-probability support, not calibrated diagnostic certainty.\n\n"
+            f"Amber highlights the lowest-support decile ({lower_support_fraction:.1%} "
+            "of segmented tumour voxels in this case).\n\n"
             "Review low-support or anatomically implausible regions against all source sequences before accepting the segmentation."
         )
         if modality_support:
@@ -1147,16 +1388,23 @@ def _run_pipeline(input_source: str | dict,
             except Exception as exc:  # noqa: BLE001 - optional planning data
                 warnings.append(f"Diffusion planning upload ignored: {exc}")
 
+    if progress_callback is not None:
+        progress_callback("rendering")
     plot_3d = _build_3d_plot(seg_analysis, scans.volumes["t2"],
                              None, show_classes=show_classes)
     surgical_plot = _build_surgical_planning_plot(plot_3d, planning_series)
     surgical_summary = _surgical_planning_markdown(
         volumes, confidence_map, planning_series)
-    plot_mpr = _build_mpr_plot(scan_volume, seg_analysis, axial_idx,
-                               sagittal_idx, coronal_idx,
-                               opacity=overlay_opacity,
-                               show_classes=show_classes,
-                               confidence_map=confidence_map)
+    plot_mpr = (
+        None if mpr_token is not None
+        else _build_mpr_plot(scan_volume, seg_analysis, axial_idx,
+                             sagittal_idx, coronal_idx,
+                             opacity=overlay_opacity,
+                             show_classes=show_classes,
+                             confidence_map=confidence_map,
+                             confidence_cutoff=confidence_cutoff,
+                             axial_diameters=axial_diameters)
+    )
     # Exports
     t2_meta = metadata["t2"]
     spacing = tuple(float(s) for s in t2_meta.voxel_spacing_mm)
@@ -1174,7 +1422,8 @@ def _run_pipeline(input_source: str | dict,
         nib.save(nib.Nifti1Image(seg_analysis.astype(np.int16), np.eye(4)),
                  nifti_path)
     snaps = _snapshot_mpr_pngs(scan_volume, seg_analysis, workdir,
-                               confidence_map=confidence_map)
+                               confidence_map=confidence_map,
+                               confidence_cutoff=confidence_cutoff)
     rano = rano_diameters(np.isin(seg_analysis, [1, 2, 3]), spacing)
     prior_seg = _load_prior_segmentation(prior_path, demo_prior, seg_analysis)
     cmp = _compare_to_prior(
@@ -1197,8 +1446,8 @@ def _run_pipeline(input_source: str | dict,
                                    "Mean model support within segmented tumour: "
                                    f"{mean_confidence:.0%}. "
                                    f"{lower_support_fraction:.1%} of segmented tumour voxels "
-                                   "were below the 70% review threshold. Amber in the MPR "
-                                   "snapshots marks those lower-support regions. This is a "
+                                   "are in the lowest-support decile. Amber in the MPR "
+                                   "snapshots marks that decile. This is a "
                                    "model-review cue, not calibrated diagnostic certainty."
                                ) if confidence_map is not None else "")
     stl_list = [stl_paths[k] for k in sorted(stl_paths)]
@@ -1221,6 +1470,13 @@ def _run_pipeline(input_source: str | dict,
         warn_md += ("\n\n" if warn_md else "") + "> " + flag
     downloads = (stl_list + ([glb_path] if glb_path else []) + [nifti_path]
                  + extra_downloads + planning_downloads)
+    if mpr_token is not None:
+        put_mpr_arrays(
+            mpr_token, scan_volume, seg_analysis,
+            confidence_map=confidence_map,
+            confidence_cutoff=confidence_cutoff,
+            axial_diameters=axial_diameters,
+        )
     _maybe_cleanup_workdir(workdir)
     return (plot_3d, plot_mpr, metrics_md, warn_md, report, downloads,
             surgical_plot, surgical_summary)
