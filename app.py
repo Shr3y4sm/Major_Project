@@ -33,7 +33,13 @@ from scipy.spatial import ConvexHull
 from skimage import measure
 
 from src.anonymize import anonymize_dicom_zip
-from src.bratsify import BratsifyConfig, BratsifyReport, write_provenance
+from src.bratsify import (
+    BratsifyConfig,
+    BratsifyReport,
+    head_mask,
+    n4_bias_correct,
+    write_provenance,
+)
 from src.dicom_loader import (
     IngestionError,
     PlanningSeries,
@@ -58,6 +64,11 @@ from src.postprocess import (cleanup_prediction, rano_classification,
                              rano_diameters, tumor_flag)
 from src.planning_registration import prepare_planning_volume
 from src.report import write_html_report
+from src.surgical_planning import (
+    SurgicalMeasurements,
+    estimate_brain_mask,
+    measure_tumour_clearances,
+)
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -708,7 +719,8 @@ def _build_3d_plot(
 
 
 def _build_surgical_planning_plot(tumour_plot: go.Figure,
-                                  planning_series: list | None = None
+                                  planning_series: list | None = None,
+                                  closest_tumour_voxel: tuple[int, int, int] | None = None,
                                   ) -> go.Figure:
     """Present the existing tumour mesh as an explicitly draft planning layer.
 
@@ -723,6 +735,14 @@ def _build_surgical_planning_plot(tumour_plot: go.Figure,
         if loaded_roles else
         "Tumour layer only · no patient-specific vessels or tracts loaded"
     )
+    if closest_tumour_voxel is not None:
+        x, y, z = closest_tumour_voxel
+        fig.add_trace(go.Scatter3d(
+            x=[z], y=[y], z=[x], mode="markers",
+            marker=dict(color="#FBBF24", size=7, symbol="diamond"),
+            name="Closest tumour point to brain boundary",
+            hovertemplate="Closest tumour-surface point<extra></extra>",
+        ))
     fig.update_layout(
         title="Pre-operative planning overview — draft tumour map",
         annotations=[dict(
@@ -739,42 +759,55 @@ def _build_surgical_planning_plot(tumour_plot: go.Figure,
 
 def _surgical_planning_markdown(volumes: dict[str, float],
                                 confidence_map: np.ndarray | None,
-                                planning_series: list | None = None) -> str:
-    """Create a surgeon-facing availability and review gate summary."""
+                                planning_series: list | None = None,
+                                measurements: SurgicalMeasurements | None = None) -> str:
+    """Create a surgeon-facing measurement panel and review gate summary."""
     whole_tumour = volumes.get("Total Whole Tumor", 0.0)
     support = "Model-support map available for tumour review." if confidence_map is not None else \
         "No model-support map is available for this inference path."
     candidates = planning_series or []
-    def layer_status(role: str, required_action: str) -> tuple[str, str]:
-        match = next((item for item in candidates if item.role == role), None)
-        if match is None:
-            return "Not loaded", required_action
-        return ("Candidate detected", 
-                f"Validate and register ‘{match.description}’ before use")
-
-    vascular_status, vascular_action = layer_status(
-        "vascular", "Register TOF-MRA or CTA before corridor planning")
-    tract_status, tract_action = layer_status(
-        "tractography", "Register DTI/tractography before eloquent-pathway review")
-    functional_status, functional_action = layer_status(
-        "functional", "Add approved task-fMRI / mapping output if relevant")
+    measurements = measurements or SurgicalMeasurements()
+    diameter = (
+        f"{measurements.max_axial_diameter_mm:.1f} mm"
+        if measurements.max_axial_diameter_mm is not None else "—"
+    )
+    brain_distance = (
+        "Unreliable — estimated brain mask volume outside 0.8–2.0 L"
+        if not measurements.brain_surface_distance_reliable
+        and measurements.brain_mask_volume_l is not None else
+        "Tumour abuts estimated brain surface"
+        if measurements.minimum_brain_surface_distance_mm == 0 else
+        f"{measurements.minimum_brain_surface_distance_mm:.1f} mm"
+        if measurements.minimum_brain_surface_distance_mm is not None else "—"
+    )
+    brain_volume = (
+        f"{measurements.brain_mask_volume_l:.2f} L"
+        if measurements.brain_mask_volume_l is not None else "—"
+    )
+    midline_distance = (
+        f"{measurements.minimum_midline_distance_mm:.1f} mm"
+        if measurements.minimum_midline_distance_mm is not None else "—"
+    )
     detected = ("\n\n**Detected candidate planning series:** " + ", ".join(
         f"{item.role} ({item.description})" for item in candidates
     ) + ". They are not yet registered planning layers."
                 if candidates else "")
     return (
-        "## Pre-operative planning gate\n\n"
-        "**Status: draft anatomical review — not approved for navigation.**\n\n"
-        "| Planning layer | Status | Required action |\n"
-        "| --- | --- | --- |\n"
-        f"| Tumour segmentation ({whole_tumour:.2f} cm³) | Available | Surgeon reviews contours against source MRI |\n"
-        f"| Intracranial vessels | {vascular_status} | {vascular_action} |\n"
-        f"| White-matter tracts | {tract_status} | {tract_action} |\n"
-        f"| Functional cortex | {functional_status} | {functional_action} |\n\n"
+        "### Tumour measurements\n\n"
+        "| Measurement | Value |\n"
+        "| --- | ---: |\n"
+        f"| Tumour volume | {whole_tumour:.2f} cm³ |\n"
+        f"| Max axial diameter | {diameter} |\n"
+        f"| Estimated brain-mask volume | {brain_volume} |\n"
+        f"| Minimum distance to brain surface (approx.) | {brain_distance} |\n"
+        f"| Minimum distance to midline (approx.) | {midline_distance} |\n\n"
+        "> Brain surface is estimated from image intensity, not segmented by a "
+        "validated tool. Distances are approximate geometric review measurements, "
+        "not safety margins or recommended surgical routes.\n\n"
         f"{support}\n\n"
         f"{detected}\n\n"
-        "### Safety gate\n\n"
-        "No surgical trajectory or clearance distance is generated until critical anatomy is supplied, registered, and reviewed by the surgeon."
+        "Vessel, white-matter tract and functional-cortex clearance requires "
+        "registered atlas layers, not included in this build."
     )
 
 
@@ -844,6 +877,7 @@ _MPR_CACHE: dict[
     tuple[
         np.ndarray, np.ndarray, np.ndarray | None, float | None,
         dict[str, AxialDiameter | None] | None,
+        SurgicalMeasurements | None,
     ],
 ] = {}
 _MPR_ORDER: list[str] = []
@@ -857,6 +891,7 @@ def put_mpr_arrays(
     confidence_map: np.ndarray | None = None,
     confidence_cutoff: float | None = None,
     axial_diameters: dict[str, AxialDiameter | None] | None = None,
+    surgical_measurements: SurgicalMeasurements | None = None,
 ) -> None:
     now = time.monotonic()
     expired = [
@@ -887,6 +922,7 @@ def put_mpr_arrays(
         None if confidence_map is None else confidence_map.astype(np.float32),
         confidence_cutoff,
         axial_diameters,
+        surgical_measurements,
     )
     _MPR_CREATED_AT[token] = now
     _MPR_ORDER.append(token)
@@ -897,6 +933,7 @@ def get_mpr_arrays(
 ) -> tuple[
     np.ndarray, np.ndarray, np.ndarray | None, float | None,
     dict[str, AxialDiameter | None] | None,
+    SurgicalMeasurements | None,
 ] | None:
     return _MPR_CACHE.get(token)
 
@@ -1305,6 +1342,40 @@ def _run_pipeline(input_source: str | dict,
     axial_diameters = _measure_axial_structures(
         seg_analysis, metadata["t2"].voxel_spacing_mm
     )
+    t1_for_brain_mask = scans.volumes["t1"]
+    if not use_bratsify:
+        t1_for_brain_mask, n4_info = n4_bias_correct(
+            t1_for_brain_mask,
+            head_mask(t1_for_brain_mask),
+            metadata["t1"].voxel_spacing_mm,
+            BratsifyConfig(),
+        )
+        if not n4_info.get("applied"):
+            warnings.append(
+                "N4 bias correction for the brain-mask estimate was not applied "
+                f"({n4_info.get('reason', 'no reason provided')}); using the available T1."
+            )
+    brain_mask = estimate_brain_mask(t1_for_brain_mask)
+    clearances = measure_tumour_clearances(
+        seg_analysis, brain_mask, metadata["t1"].voxel_spacing_mm,
+        metadata["t1"].affine,
+    )
+    whole_tumour_diameter = axial_diameters.get("Total Whole Tumor")
+    surgical_measurements = SurgicalMeasurements(
+        max_axial_diameter_mm=(
+            None if whole_tumour_diameter is None
+            else whole_tumour_diameter.max_diameter_mm
+        ),
+        brain_mask_volume_l=clearances.brain_mask_volume_l,
+        brain_surface_distance_reliable=(
+            clearances.brain_surface_distance_reliable
+        ),
+        minimum_brain_surface_distance_mm=(
+            clearances.minimum_brain_surface_distance_mm
+        ),
+        minimum_midline_distance_mm=clearances.minimum_midline_distance_mm,
+        closest_tumour_voxel=clearances.closest_tumour_voxel,
+    )
     flag = tumor_flag(volumes, threshold_cm3=NORMAL_WT_THRESHOLD_CM3)
     metrics_md = _build_metrics_markdown(volumes, flag, source=seg_source,
                                          model_warning=model_warning,
@@ -1392,9 +1463,11 @@ def _run_pipeline(input_source: str | dict,
         progress_callback("rendering")
     plot_3d = _build_3d_plot(seg_analysis, scans.volumes["t2"],
                              None, show_classes=show_classes)
-    surgical_plot = _build_surgical_planning_plot(plot_3d, planning_series)
+    surgical_plot = _build_surgical_planning_plot(
+        plot_3d, planning_series, surgical_measurements.closest_tumour_voxel
+    )
     surgical_summary = _surgical_planning_markdown(
-        volumes, confidence_map, planning_series)
+        volumes, confidence_map, planning_series, surgical_measurements)
     plot_mpr = (
         None if mpr_token is not None
         else _build_mpr_plot(scan_volume, seg_analysis, axial_idx,
@@ -1476,6 +1549,7 @@ def _run_pipeline(input_source: str | dict,
             confidence_map=confidence_map,
             confidence_cutoff=confidence_cutoff,
             axial_diameters=axial_diameters,
+            surgical_measurements=surgical_measurements,
         )
     _maybe_cleanup_workdir(workdir)
     return (plot_3d, plot_mpr, metrics_md, warn_md, report, downloads,

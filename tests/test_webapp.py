@@ -25,6 +25,7 @@ class _Backend:
             str, tuple[
                 np.ndarray, np.ndarray, np.ndarray | None, float | None,
                 dict[str, app_mod.AxialDiameter | None] | None,
+                app_mod.SurgicalMeasurements | None,
             ]
         ] = {}
         self.last_overlay: tuple[
@@ -70,6 +71,14 @@ class _Backend:
                 None,
                 None,
                 None,
+                app_mod.SurgicalMeasurements(
+                    max_axial_diameter_mm=5.0,
+                    brain_mask_volume_l=1.25,
+                    brain_surface_distance_reliable=True,
+                    minimum_brain_surface_distance_mm=2.0,
+                    minimum_midline_distance_mm=3.0,
+                    closest_tumour_voxel=(1, 1, 1),
+                ),
             )
         segmentation = self.output_dir / "segmentation.nii.gz"
         image = nib.Nifti1Image(np.ones((4, 4, 4), dtype=np.uint8), np.eye(4))
@@ -139,6 +148,14 @@ def test_page_includes_analysis_progress_bar_and_result_skeleton(monkeypatch, tm
     assert "q('#analysis-loading').classList.remove('hidden')" in page
     assert "q('#analysis-loading').classList.add('hidden')" in page
     assert "function clearResults()" in page
+    assert "Learning simulation" not in page
+    assert (
+        "Vessel, white-matter tract and functional-cortex clearance requires "
+        "registered atlas layers, not included in this build."
+    ) in page
+    assert (
+        ".surgical .clearance-note summary{color:#f5f5f7}" in page
+    )
 
 
 def _wait_for_job(client: TestClient, token: str) -> dict:
@@ -170,6 +187,17 @@ def test_uploads_are_cleaned_and_exports_remain_available(monkeypatch, tmp_path)
     response = client.get("/api/result", params={"token": token})
     assert response.status_code == 200
     result = response.json()
+    assert "Tumour volume" in result["planning"]
+    assert "Max axial diameter" in result["planning"]
+    assert "Minimum distance to brain surface (approx.)" in result["planning"]
+    assert "Estimated brain-mask volume" in result["planning"]
+    assert "1.25 L" in result["planning"]
+    assert "2.0 mm" in result["planning"]
+    assert "Minimum distance to midline (approx.)" in result["planning"]
+    assert "3.0 mm" in result["planning"]
+    assert result["surgical"]["data"][-1]["name"] == (
+        "Closest tumour point to brain boundary"
+    )
     assert result["mpr"] == {
         "axial": {"length": 4, "initial": 2},
         "sagittal": {"length": 2, "initial": 1},
@@ -292,6 +320,7 @@ def test_mpr_slice_returns_clamped_png_for_result_token(monkeypatch, tmp_path):
         confidence,
         0.25,
         None,
+        None,
     )
     response = client.get(
         "/api/mpr_slice",
@@ -316,6 +345,7 @@ def test_mpr_slice_returns_clamped_png_for_result_token(monkeypatch, tmp_path):
         None,
         None,
         {"Necrotic Core": measurement},
+        None,
     )
     response = client.get(
         "/api/mpr_slice",

@@ -25,13 +25,9 @@ from PIL import Image as PILImage
 from PIL import ImageDraw as PILImageDraw
 import numpy as np
 
-from src.atlas_learning import atlas_learning_figure
-from src.learning_simulation import generic_neuroanatomy_figure
 from src.surgical_planning import build_preoperative_plan
 
 PROJECT_ROOT = Path(__file__).resolve().parent
-ATLAS_TEMPLATE = PROJECT_ROOT / "data" / "atlas" / "MNI152_T1_2mm_brain.nii.gz"
-ATLAS_LABELS = PROJECT_ROOT / "data" / "atlas" / "AAL_atlas.nii.gz"
 
 _ANALYSIS_JOBS: dict[str, dict[str, Any]] = {}
 _ANALYSIS_RESULTS: dict[str, dict[str, Any]] = {}
@@ -72,27 +68,15 @@ geometry for review; it does not generate a surgical route.</p>
 PAGE = re.sub(r'<details><summary>Add surgical planning data</summary>.*?</details></details>',
               SURGICAL_INPUTS, PAGE, count=1)
 PAGE = PAGE.replace(
-    '<button class="tab" data-view="planning">Surgical review</button>',
-    '<button class="tab" data-view="planning">Surgical review</button>'
-    '<button class="tab" data-view="learning">Learning simulation</button>')
-PAGE = PAGE.replace(
-    '<div class="downloads" id="downloads"></div>',
-    '<div class="view hidden" id="learning"><div class="surgical">'
-    '<div class="eyebrow">Educational anatomy projection</div><h2>See the lesion in anatomical context.</h2>'
-    '<p>The patient tumour is affine-registered to a labelled MNI anatomy atlas for '
-    'learning and discussion. It is not a navigation transform, a patient-specific '
-    'vessel map, or a clearance measurement.</p>'
-    '<div id="learning-summary" class="metrics"></div>'
-    '<div id="learning-plot" class="plot"></div></div></div>'
-    '<div class="downloads" id="downloads"></div>')
-PAGE = PAGE.replace(
-    "Plotly.react('planning-plot',d.surgical.data,d.surgical.layout,{responsive:true});",
-    "Plotly.react('planning-plot',d.surgical.data,d.surgical.layout,{responsive:true});"
-    "q('#learning-summary').innerHTML=report(d.learning_summary);"
-    "Plotly.react('learning-plot',d.learning.data,d.learning.layout,{responsive:true});")
+    '<div id="planning-summary" class="metrics"></div>',
+    '<div id="planning-summary" class="metrics"></div>'
+    '<details class="clearance-note"><summary>Vessel, white-matter tract and '
+    'functional-cortex clearance requires registered atlas layers, not included '
+    'in this build.</summary></details>')
 PAGE = PAGE.replace("</style>", """
+.surgical .clearance-note{background:#30283a;border-color:#6b6077;color:#f5f5f7}
+.surgical .clearance-note summary{color:#f5f5f7}
 .metrics h3{margin:20px 0 10px;font-size:18px;letter-spacing:-.02em;color:#1d1d1f}.metrics h3:first-child{margin-top:0}
-.atlas-note{margin:22px 0 8px!important;padding:10px 12px;border-left:3px solid #a78bfa;background:#30283a;border-radius:0 9px 9px 0;color:#ede9fe!important;font-size:12px}
 .metrics table{width:100%;border-collapse:separate;border-spacing:0;border:1px solid #e1e1e5;border-radius:13px;overflow:hidden;margin:12px 0}
 .metrics th{background:#f7f7f8;text-align:left;font-size:12px;color:#6e6e73;padding:10px 12px}.metrics td{padding:11px 12px;border-top:1px solid #ececef}.metrics th:last-child,.metrics td:last-child{text-align:right;font-variant-numeric:tabular-nums}
 .metrics blockquote{margin:12px 0;padding:10px 13px;border-left:3px solid #0071e3;background:#f3f8ff;border-radius:0 10px 10px 0;color:#38485d;font-size:13px}.metrics hr{border:0;border-top:1px solid #e1e1e5;margin:22px 0}.metrics p{margin:10px 0;color:#4a4a4f}
@@ -178,9 +162,9 @@ PAGE = (
     PAGE[:_analysis_handler_start]
     + """function clearResults(){
 q('#results').classList.add('hidden');q('#metrics').replaceChildren();
-q('#planning-summary').replaceChildren();q('#learning-summary').replaceChildren();
+q('#planning-summary').replaceChildren();
 q('#downloads').replaceChildren();
-for(const id of ['surface-plot','planning-plot','learning-plot']){
+for(const id of ['surface-plot','planning-plot']){
 const plot=q(`#${id}`);if(plot.data)Plotly.purge(plot);
 }
 for(const axis of ['axial','sagittal','coronal']){
@@ -211,8 +195,6 @@ msg.classList.add('hidden');q('#results').classList.remove('hidden');
 q('#metrics').innerHTML=report(d.metrics);q('#planning-summary').innerHTML=report(d.planning);
 Plotly.react('surface-plot',d.surface.data,d.surface.layout,{responsive:true});renderMpr(d);
 Plotly.react('planning-plot',d.surgical.data,d.surgical.layout,{responsive:true});
-Plotly.react('learning-plot',d.learning.data,d.learning.layout,{responsive:true});
-q('#learning-summary').innerHTML=report(d.learning_summary);
 q('#downloads').innerHTML=d.downloads.map(x=>`<a href="/api/download/${d.token}/${x.name}">${x.name}</a>`).join('');
 }catch(err){clearResults();q('#empty').classList.add('hidden');msg.className='status error';msg.textContent=err.message}
 finally{clearInterval(timer);q('#analysis-loading').classList.add('hidden');button.disabled=false}
@@ -301,35 +283,14 @@ def create_app(backend: Any) -> FastAPI:
                  if Path(path).name == "segmentation.nii.gz"),
                 None,
             )
-            learning = generic_neuroanatomy_figure(show_simulated_tumour=False)
-            learning_summary = (
-                "### Anatomy explorer\n\n"
-                "> Patient-to-atlas projection was unavailable for this study. The displayed anatomy "
-                "reference is generic and is not patient-specific."
-            )
             if segmentation:
                 plan_report = Path(segmentation).parent / "preoperative_mapping_review.json"
                 plan, _layers, surgical = build_preoperative_plan(
-                    segmentation, layer_paths, str(plan_report)
+                    segmentation, layer_paths, str(plan_report),
+                    measurements=mpr_arrays[5],
                 )
                 planning = plan.markdown()
                 downloads = [*downloads, str(plan_report)]
-                if isinstance(source, dict) and ATLAS_TEMPLATE.is_file() and ATLAS_LABELS.is_file():
-                    try:
-                        learning, note, learning_summary = atlas_learning_figure(
-                            source["t1"], segmentation, str(ATLAS_TEMPLATE), str(ATLAS_LABELS)
-                        )
-                        learning_summary += (
-                            "\n\n> The purple lesion is the model segmentation "
-                            "projected into a labelled MNI reference atlas. " + note
-                        )
-                    except Exception as atlas_error:
-                        learning_summary = (
-                            "### Anatomy explorer\n\n"
-                            "> Atlas projection could not be created for this study ("
-                            + str(atlas_error)
-                            + "). The generic reference shown is not patient-specific."
-                        )
             exports[token] = {
                 Path(path).name: Path(path)
                 for path in downloads
@@ -339,10 +300,8 @@ def create_app(backend: Any) -> FastAPI:
                 "surface": json.loads(surface.to_json()),
                 "mpr": mpr_controls,
                 "surgical": json.loads(surgical.to_json()),
-                "learning": json.loads(learning.to_json()),
                 "metrics": metrics + ("\n\n" + warnings if warnings else ""),
                 "planning": planning,
-                "learning_summary": learning_summary,
                 "token": token,
                 "downloads": [{"name": name} for name in exports[token]],
             }
@@ -466,7 +425,7 @@ def create_app(backend: Any) -> FastAPI:
             return Response(status_code=404)
         (
             scan_volume, pred_orig, confidence_map, confidence_cutoff,
-            axial_diameters,
+            axial_diameters, _surgical_measurements,
         ) = arrays
 
         if axis == "axial":

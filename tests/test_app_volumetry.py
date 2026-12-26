@@ -186,7 +186,7 @@ def test_mpr_cache_casts_arrays_and_expires_and_caps_entries(monkeypatch):
     app_mod.put_mpr_arrays("expired", scan, segmentation, confidence)
     (
         cached_scan, cached_segmentation, cached_confidence, cutoff,
-        cached_diameters,
+        cached_diameters, surgical_measurements,
     ) = \
         app_mod.get_mpr_arrays("expired")
     assert cached_scan.dtype == np.float16
@@ -194,6 +194,7 @@ def test_mpr_cache_casts_arrays_and_expires_and_caps_entries(monkeypatch):
     assert cached_confidence.dtype == np.float32
     assert cutoff == app_mod._support_decile_cutoff(segmentation, confidence)
     assert cached_diameters is None
+    assert surgical_measurements is None
 
     now[0] = 15 * 60
     app_mod.put_mpr_arrays("one", scan, segmentation)
