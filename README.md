@@ -1,6 +1,6 @@
 # Brain Tumour Segmentation
 
-This project implements a multimodal 3D brain tumour segmentation workflow for BraTS-style MRI data. It reconstructs a 3D U-Net from the Phase 1 notebook architecture, preprocesses four MRI modalities, runs inference with ONNX Runtime, and presents the result in an interactive Gradio application.
+This project implements a multimodal 3D brain tumour segmentation workflow for BraTS-style MRI data. It reconstructs a 3D U-Net from the Phase 1 notebook architecture, preprocesses four MRI modalities, runs inference with ONNX Runtime or a separately labelled public MONAI model, and presents the result in a FastAPI web interface.
 
 The application supports both individual NIfTI uploads and a ZIP archive containing DICOM series. Results include tumour-class volume estimates in cm3, an interactive 3D surface view, and a three-plane 2D multiplanar reconstruction (MPR) viewer.
 
@@ -63,18 +63,38 @@ Class map -> original-space reconstruction -> volumes and visualizations
 PYTHONPATH=. .venv/bin/python app.py
 # → http://127.0.0.1:7860  (override with APP_HOST / APP_PORT, see .env.example)
 
-# Docker (weights + config mounted at runtime, never baked into the image)
+# Docker (includes the pinned public MONAI BraTS model)
 docker build -t brats-seg .
-docker run --rm -p 7860:7860 \
-  -v /host/path/artifacts:/app/artifacts:ro \
+docker run --rm -p 127.0.0.1:7860:7860 \
   -e BRATSIFY=1 -e ARTIFACT_RETENTION_HOURS=24 \
   brats-seg
 ```
 
+Docker publishes on host loopback in this example and downloads MONAI's
+`brats_mri_segmentation` 0.4.8 bundle during the image build. The bundle's
+license and data-use notice are retained in the image. Docker installs
+CPU-only runtime dependencies from
+[`requirements.runtime.txt`](./requirements.runtime.txt); the standard
+[`requirements.txt`](./requirements.txt) remains the development environment.
+
+### Deploy to Render
+
+The repository includes [`render.yaml`](./render.yaml). In Render, choose
+**New → Blueprint**, connect this repository, and apply the Blueprint to create
+the Docker web service. Render supplies the public HTTPS URL and its `PORT`
+environment variable; no model file needs to be committed to Git.
+
+The URL is internet-accessible. MRI uploads are processed by Render, so only
+use synthetic or otherwise non-sensitive data on this demo deployment. Uploaded
+files are removed after processing; generated results are retained for the
+configured `ARTIFACT_RETENTION_HOURS` window. For a one-day demo, delete the
+Render service from its dashboard when finished to stop further service charges.
+
 ### Hospital / lab / clinic deployment notes
 
-- **Model weights are NOT in this repo** (`artifacts/` is git-ignored).
-  Export them on the deployment machine from the trained checkpoint:
+- **Project-trained model weights are NOT in this repo** (`artifacts/` is
+  git-ignored). To use your trained checkpoint instead of the bundled public
+  MONAI model, export it on the deployment machine:
   `python -m src.export_onnx --checkpoint /secure/best_unet.pt --output artifacts/best_unet.onnx`,
   then `python -m src.verify_onnx`. A `*.PLACEHOLDER` marker next to the
   `.onnx`/`.pt` means untrained dummy weights — the UI shows a 🚨 banner.
@@ -93,8 +113,8 @@ docker run --rm -p 7860:7860 \
 
 ```text
 .
-|-- app.py                         Gradio application and visualisation workflow
-|-- Dockerfile                     Production container (code only; weights mounted)
+|-- app.py                         Analysis pipeline and server entry point
+|-- Dockerfile                     Production container with public MONAI model
 |-- .dockerignore
 |-- .env.example                   Server, pipeline and retention settings
 |-- LICENSE                        MIT + medical research-use disclaimer
@@ -164,7 +184,8 @@ python app.py
 
 Open `http://localhost:7860` in a browser.
 
-The application binds to `0.0.0.0:7860`. To use another port, change the `server_port` value in the `app.launch` call in `app.py`.
+The local application defaults to `127.0.0.1:7860`. Set `APP_HOST` and
+`APP_PORT` to override these values; `PORT` takes precedence for Render.
 
 ### NIfTI Input
 
@@ -175,7 +196,7 @@ Choose `NIfTI Files` and upload one file for each modality:
 3. T2
 4. FLAIR
 
-All four volumes must have matching matrix dimensions and compatible spatial orientations. Filenames should contain the modality tokens `t1`, `t1ce`, `t2`, and `flair` when files are passed to the loader as a list. The Gradio application passes an explicit mapping, so the upload controls determine the modality.
+All four volumes must have matching matrix dimensions and compatible spatial orientations. Filenames should contain the modality tokens `t1`, `t1ce`, `t2`, and `flair` when files are passed to the loader as a list. The web interface passes an explicit mapping, so the upload controls determine the modality.
 
 ### DICOM ZIP Input
 

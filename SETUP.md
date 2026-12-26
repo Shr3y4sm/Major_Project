@@ -93,4 +93,10 @@ Suites: `test_unified`, `test_partial`, `test_dicom_loader`, `test_bratsify`,
   uses a synthetic marker so it passes whether placeholder or trained weights
   are installed.
 - **Docker (optional):** `docker build -t brats-seg .` then
-  `docker run --rm -p 7860:7860 -v /path/artifacts:/app/artifacts:ro brats-seg`.
+  `docker run --rm -p 127.0.0.1:7860:7860 brats-seg`. The image uses CPU-only
+  dependencies from `requirements.runtime.txt` and downloads the pinned
+  public MONAI model during build.
+- **Render:** create a Blueprint from this repository and apply `render.yaml`.
+  The service uses Render's `PORT` variable and is publicly accessible; use
+  only synthetic or non-sensitive data. Delete the service from the Render
+  dashboard after the one-day demo to stop service charges.

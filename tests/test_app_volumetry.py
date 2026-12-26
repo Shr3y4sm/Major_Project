@@ -34,6 +34,24 @@ def _have_sample() -> bool:
         os.path.exists(BRATS2020_SEG)
 
 
+def test_pretrained_model_is_used_when_project_onnx_is_absent(monkeypatch, tmp_path):
+    monkeypatch.setattr(app_mod, "ONNX_PATH", str(tmp_path / "best_unet.onnx"))
+    monkeypatch.setattr(app_mod, "pretrained_brats_available", lambda: True)
+    monkeypatch.delenv("USE_PRETRAINED_BRATS", raising=False)
+
+    assert app_mod._use_pretrained_brats_model()
+
+
+def test_project_onnx_takes_precedence_over_pretrained_model(monkeypatch, tmp_path):
+    onnx_path = tmp_path / "best_unet.onnx"
+    onnx_path.touch()
+    monkeypatch.setattr(app_mod, "ONNX_PATH", str(onnx_path))
+    monkeypatch.setattr(app_mod, "pretrained_brats_available", lambda: True)
+    monkeypatch.delenv("USE_PRETRAINED_BRATS", raising=False)
+
+    assert not app_mod._use_pretrained_brats_model()
+
+
 def test_compute_volumes_uses_original_spacing_exact():
     """Volumes must equal count * orig_spacing / 1000 (no 128^3 factor)."""
     spacing = (1.0, 1.0, 1.0)

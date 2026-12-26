@@ -16,10 +16,10 @@ from typing import Any
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+
 from src.atlas_learning import atlas_learning_figure
 from src.learning_simulation import generic_neuroanatomy_figure
 from src.surgical_planning import build_preoperative_plan
-
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 ATLAS_TEMPLATE = PROJECT_ROOT / "data" / "atlas" / "MNI152_T1_2mm_brain.nii.gz"
@@ -114,6 +114,7 @@ def create_app(backend: Any) -> FastAPI:
         same_patient: bool = Form(False),
     ) -> JSONResponse:
         upload_dir = Path(tempfile.mkdtemp(prefix="neurovista_upload_"))
+        anonymized_zip: Path | None = None
         try:
             if mode == "nifti":
                 files = {key: save(value, upload_dir) for key, value in {
@@ -126,7 +127,8 @@ def create_app(backend: Any) -> FastAPI:
                 if not source:
                     raise ValueError("Upload a DICOM ZIP to run analysis.")
                 if anonymize:
-                    source = backend.anonymize_dicom_zip(source)
+                    anonymized_zip = Path(backend.anonymize_dicom_zip(source))
+                    source = str(anonymized_zip)
             result = backend._run_pipeline(
                 source, 78, 120, 120, "flair", .8, [1, 2, 3], 50,
                 planning_vascular_path=save(vascular, upload_dir),
@@ -151,7 +153,7 @@ def create_app(backend: Any) -> FastAPI:
                 "reference is generic and is not patient-specific."
             )
             if segmentation:
-                plan_report = upload_dir / "preoperative_mapping_review.json"
+                plan_report = Path(segmentation).parent / "preoperative_mapping_review.json"
                 plan, _layers, surgical = build_preoperative_plan(segmentation, layer_paths, str(plan_report))
                 planning = plan.markdown()
                 downloads = [*downloads, str(plan_report)]
@@ -179,6 +181,12 @@ def create_app(backend: Any) -> FastAPI:
             })
         except Exception as exc:  # user-visible validation / inference errors
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        finally:
+            try:
+                shutil.rmtree(upload_dir)
+            finally:
+                if anonymized_zip is not None:
+                    anonymized_zip.unlink(missing_ok=True)
 
     @api.get("/api/download/{token}/{name}")
     def download(token: str, name: str) -> FileResponse:

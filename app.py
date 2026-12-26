@@ -103,15 +103,20 @@ _engine: Optional[ONNXInferenceEngine] = None
 
 
 def _use_pretrained_brats_model() -> bool:
-    """Select the installed public model while the local U-Net is a placeholder.
+    """Select the installed public model when the local U-Net is unavailable.
 
     Set ``USE_PRETRAINED_BRATS=0`` to force the project's exported ONNX U-Net.
     A trained local ONNX model takes precedence automatically once its
-    ``.PLACEHOLDER`` marker has been removed.
+    file is present and its ``.PLACEHOLDER`` marker has been removed.
     """
     if os.environ.get("USE_PRETRAINED_BRATS", "1").lower() in ("0", "false", "no"):
         return False
-    return pretrained_brats_available() and Path(str(ONNX_PATH) + ".PLACEHOLDER").is_file()
+    if not pretrained_brats_available():
+        return False
+    return (
+        not Path(ONNX_PATH).is_file()
+        or Path(str(ONNX_PATH) + ".PLACEHOLDER").is_file()
+    )
 
 
 def _purge_stale_workdirs() -> None:
@@ -2123,7 +2128,7 @@ if __name__ == "__main__":
     from webapp import create_app
 
     host = os.environ.get("APP_HOST", "127.0.0.1")
-    port = int(os.environ.get("APP_PORT", "7860") or 7860)
+    port = int(os.environ.get("PORT") or os.environ.get("APP_PORT") or "7860")
     # The Gradio builder remains available to existing tests and integrations;
     # the local product now serves the dedicated FastAPI interface instead.
     uvicorn.run(create_app(sys.modules[__name__]), host=host, port=port)

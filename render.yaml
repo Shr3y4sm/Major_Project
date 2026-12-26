@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: neurovista
+    runtime: docker
+    plan: 2c-4g
+    healthCheckPath: /
+    envVars:
+      - key: APP_HOST
+        value: 0.0.0.0
+      - key: BRATSIFY
+        value: "1"
+      - key: ARTIFACT_RETENTION_HOURS
+        value: "24"
