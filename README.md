@@ -49,20 +49,25 @@ python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
+```
 
-# Download the public fallback model (optional if you have a valid project ONNX model).
-python -m monai.bundle download \
-  --name brats_mri_segmentation \
-  --version 0.4.8 \
-  --bundle_dir artifacts/monai \
-  --progress false
+Run the app from the repository root:
 
+```bash
 python app.py
 ```
 
-Open <http://127.0.0.1:7860>. Set `APP_HOST` and `APP_PORT` to change the
-local bind address and port. `PORT` takes precedence when deployed on Render.
-See [.env.example](.env.example) for available settings.
+The app listens at <http://127.0.0.1:7860> by default. In another terminal,
+check that it responds and run the test suite:
+
+```bash
+curl -f http://127.0.0.1:7860/
+python -m pytest -q
+```
+
+Set `APP_HOST` and `APP_PORT` to change the local bind address and port; `PORT`
+takes precedence when deployed on Render. See [.env.example](.env.example) for
+available settings.
 
 ### Model options
 
@@ -70,6 +75,17 @@ See [.env.example](.env.example) for available settings.
   automatically. Its external data file, if used, must remain beside it.
 - The public MONAI BraTS 2018 model is used when the ONNX model is missing or
   marked as a placeholder. Set `MONAI_BRATS_MODEL_PATH` to its `model.pt` file.
+- If the public model is not installed, download it once from the repository
+  root:
+
+  ```bash
+  python -m monai.bundle download \
+    --name brats_mri_segmentation \
+    --version 0.4.8 \
+    --bundle_dir artifacts/monai \
+    --progress false
+  ```
+
 - To use the project ONNX model even when the public model is installed, set
   `USE_PRETRAINED_BRATS=0`.
 - Export a trained checkpoint with
