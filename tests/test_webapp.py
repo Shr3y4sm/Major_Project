@@ -26,6 +26,7 @@ class _Backend:
                 np.ndarray, np.ndarray, np.ndarray | None, float | None,
                 dict[str, app_mod.AxialDiameter | None] | None,
                 app_mod.SurgicalMeasurements | None,
+                app_mod.SurgicalScene | None,
             ]
         ] = {}
         self.last_overlay: tuple[
@@ -78,6 +79,12 @@ class _Backend:
                     minimum_brain_surface_distance_mm=2.0,
                     minimum_midline_distance_mm=3.0,
                     closest_tumour_voxel=(1, 1, 1),
+                ),
+                app_mod.SurgicalScene(
+                    t1_volume=np.arange(64, dtype=np.float16).reshape(4, 4, 4),
+                    brain_mask=np.ones((4, 4, 4), dtype=bool),
+                    affine=np.eye(4),
+                    axial_diameters={},
                 ),
             )
         segmentation = self.output_dir / "segmentation.nii.gz"
@@ -195,9 +202,13 @@ def test_uploads_are_cleaned_and_exports_remain_available(monkeypatch, tmp_path)
     assert "2.0 mm" in result["planning"]
     assert "Minimum distance to midline (approx.)" in result["planning"]
     assert "3.0 mm" in result["planning"]
-    assert result["surgical"]["data"][-1]["name"] == (
-        "Closest tumour point to brain boundary"
-    )
+    result_trace_names = {
+        trace["name"] for trace in result["surgical"]["data"]
+    }
+    assert "Closest tumour point to brain boundary" in result_trace_names
+    assert "Illustrative straight corridor" in result_trace_names
+    assert "Necrotic core" in result_trace_names
+    assert result["surgical"]["layout"]["scene"]["aspectmode"] == "data"
     assert result["mpr"] == {
         "axial": {"length": 4, "initial": 2},
         "sagittal": {"length": 2, "initial": 1},
@@ -321,6 +332,7 @@ def test_mpr_slice_returns_clamped_png_for_result_token(monkeypatch, tmp_path):
         0.25,
         None,
         None,
+        None,
     )
     response = client.get(
         "/api/mpr_slice",
@@ -345,6 +357,7 @@ def test_mpr_slice_returns_clamped_png_for_result_token(monkeypatch, tmp_path):
         None,
         None,
         {"Necrotic Core": measurement},
+        None,
         None,
     )
     response = client.get(

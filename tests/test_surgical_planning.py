@@ -5,8 +5,11 @@ import numpy as np
 
 from src.surgical_planning import (
     PreoperativePlan,
+    AxialDiameter,
     SurgicalMeasurements,
+    SurgicalScene,
     build_preoperative_plan,
+    build_surgical_corridor_figure,
     estimate_brain_mask,
     measure_tumour_clearances,
 )
@@ -37,8 +40,14 @@ def test_plan_maps_layer_and_reports_geometric_clearance(tmp_path):
     assert vessel_review.supplied is True
     assert vessel_review.minimum_clearance_mm == 3.0
     assert "White-matter tracts" not in masks
-    assert len(figure.data) == 3
-    assert figure.data[-1].name == "Closest tumour point to brain boundary"
+    trace_names = {trace.name for trace in figure.data}
+    assert "Vessels" in trace_names
+    assert "Necrotic core" in trace_names
+    assert "Closest tumour point to brain boundary" in trace_names
+    assert figure.layout.scene.aspectmode == "data"
+    assert "not a surgical plan or a validated trajectory" in (
+        figure.layout.annotations[0].text
+    )
     markdown = plan.markdown()
     assert "max axial diameter" in markdown.lower()
     assert "Minimum distance to brain surface (approx.)" in markdown
@@ -110,3 +119,89 @@ def test_small_brain_mask_volume_marks_surface_distance_unreliable():
     markdown = PreoperativePlan(1.0, (), measurements=measurements).markdown()
     assert "Unreliable" in markdown
     assert "0.06 L" in markdown
+
+
+def test_corridor_figure_contains_planning_layers_annotations_and_orientation():
+    shape = (56, 56, 48)
+    t1 = np.zeros(shape, dtype=np.float32)
+    t1[5:51, 5:51, 4:44] = np.broadcast_to(
+        np.linspace(50, 150, 46)[:, None, None], (46, 46, 40)
+    )
+    brain = np.zeros(shape, dtype=bool)
+    brain[10:46, 10:46, 8:40] = True
+    x, y, z = np.ogrid[:56, :56, :48]
+    tumour = (
+        (x - 24) ** 2 + (y - 28) ** 2 + (z - 22) ** 2 <= 7**2
+    )
+    labels = np.zeros(shape, dtype=np.uint8)
+    labels[tumour & (x < 23)] = 1
+    labels[tumour & (x >= 23) & (y < 28)] = 2
+    labels[tumour & (x >= 23) & (y >= 28)] = 3
+    diameters = {
+        "Total Whole Tumor": AxialDiameter(
+            slice_index=22,
+            max_diameter_mm=14.0,
+            perpendicular_diameter_mm=12.0,
+            major_line=((18.0, 24.0), (38.0, 24.0)),
+            perpendicular_line=((28.0, 14.0), (28.0, 34.0)),
+        )
+    }
+    figure = build_surgical_corridor_figure(
+        labels,
+        SurgicalScene(t1, brain, np.eye(4), diameters),
+    )
+
+    names = [trace.name for trace in figure.data]
+    assert names[0] == "Brain surface"
+    assert "Head surface" not in names
+    assert figure.data[0].opacity == 0.12
+    tumour_traces = {
+        trace.name: trace for trace in figure.data
+        if trace.name in {"Necrotic core", "Edema", "Enhancing tumour"}
+    }
+    assert set(tumour_traces) == {
+        "Necrotic core", "Edema", "Enhancing tumour",
+    }
+    assert {
+        name: trace.color for name, trace in tumour_traces.items()
+    } == {
+        "Necrotic core": "#FB7185",
+        "Edema": "#FBBF24",
+        "Enhancing tumour": "#38BDF8",
+    }
+    assert all(trace.showlegend for trace in tumour_traces.values())
+    assert {
+        "Illustrative straight corridor", "Estimated T1-mask surface point",
+        "Corridor depth", "Midline plane", "Centroid to midline",
+    } <= set(names)
+    assert "Axial diameter 14.0 mm" in names
+    assert "Axial diameter 12.0 mm" in names
+    assert not any(name.startswith("Orientation ") for name in names)
+    assert figure.layout.scene.xaxis.visible is False
+    assert figure.layout.scene.yaxis.visible is False
+    assert figure.layout.scene.zaxis.visible is False
+    assert figure.layout.scene.aspectmode == "data"
+    annotations = figure.layout.annotations
+    arrows = [annotation for annotation in annotations if annotation.showarrow]
+    assert len(arrows) == 3
+    assert all(
+        annotation.xref == "paper"
+        and annotation.yref == "paper"
+        and annotation.axref == "pixel"
+        and annotation.ayref == "pixel"
+        for annotation in arrows
+    )
+    assert {annotation.text for annotation in annotations[1:]} == {
+        "R", "L", "A", "P", "S", "I",
+    }
+    assert all(
+        trace.textfont.size >= 16
+        for trace in figure.data
+        if trace.name in {"Corridor depth",
+                          "Axial diameter label 14.0 mm",
+                          "Axial diameter label 12.0 mm"}
+    )
+    assert "not a surgical plan or a validated trajectory" in (
+        figure.layout.annotations[0].text.replace("<br>", "")
+    )
+    assert len(figure.to_json().encode("utf-8")) < 15 * 1024 * 1024

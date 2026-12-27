@@ -20,7 +20,6 @@ from __future__ import annotations
 import os
 import re
 import time
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -65,7 +64,10 @@ from src.postprocess import (cleanup_prediction, rano_classification,
 from src.planning_registration import prepare_planning_volume
 from src.report import write_html_report
 from src.surgical_planning import (
+    AxialDiameter,
     SurgicalMeasurements,
+    SurgicalScene,
+    build_surgical_corridor_figure,
     estimate_brain_mask,
     measure_tumour_clearances,
 )
@@ -270,15 +272,6 @@ def _compute_volumes(
         total += vol
     volumes["Total Whole Tumor"] = total
     return volumes
-
-
-@dataclass(frozen=True)
-class AxialDiameter:
-    slice_index: int
-    max_diameter_mm: float
-    perpendicular_diameter_mm: float
-    major_line: tuple[tuple[float, float], tuple[float, float]]
-    perpendicular_line: tuple[tuple[float, float], tuple[float, float]]
 
 
 def _measure_axial_structures(
@@ -718,7 +711,8 @@ def _build_3d_plot(
     return fig
 
 
-def _build_surgical_planning_plot(tumour_plot: go.Figure,
+def _build_surgical_planning_plot(tumour_labels: np.ndarray,
+                                  scene: SurgicalScene,
                                   planning_series: list | None = None,
                                   closest_tumour_voxel: tuple[int, int, int] | None = None,
                                   ) -> go.Figure:
@@ -728,32 +722,16 @@ def _build_surgical_planning_plot(tumour_plot: go.Figure,
     routine four-sequence tumour study. Their absence must remain visible to a
     surgeon until registered TOF-MRA/CTA and DTI data are available.
     """
-    fig = go.Figure(tumour_plot)
-    loaded_roles = {item.role for item in planning_series or []}
-    anatomy_note = (
-        "Planning-image candidate loaded · registration QA pending"
-        if loaded_roles else
-        "Tumour layer only · no patient-specific vessels or tracts loaded"
+    fig = build_surgical_corridor_figure(
+        tumour_labels, scene,
+        closest_tumour_voxel=closest_tumour_voxel,
     )
-    if closest_tumour_voxel is not None:
-        x, y, z = closest_tumour_voxel
-        fig.add_trace(go.Scatter3d(
-            x=[z], y=[y], z=[x], mode="markers",
-            marker=dict(color="#FBBF24", size=7, symbol="diamond"),
-            name="Closest tumour point to brain boundary",
-            hovertemplate="Closest tumour-surface point<extra></extra>",
-        ))
-    fig.update_layout(
-        title="Pre-operative planning overview — draft tumour map",
-        annotations=[dict(
-            text=anatomy_note,
-            x=0.5, y=1.02, xref="paper", yref="paper", showarrow=False,
-            font=dict(color="#FDE68A", size=12),
-        )],
-        paper_bgcolor="#0B1220",
-        plot_bgcolor="#0B1220",
-        margin=dict(l=0, r=0, b=0, t=64),
-    )
+    if planning_series:
+        fig.add_annotation(
+            text="Planning-image candidate loaded · registration QA pending",
+            x=0.5, y=1.04, xref="paper", yref="paper", showarrow=False,
+            font=dict(color="#FDE68A", size=11),
+        )
     return fig
 
 
@@ -878,6 +856,7 @@ _MPR_CACHE: dict[
         np.ndarray, np.ndarray, np.ndarray | None, float | None,
         dict[str, AxialDiameter | None] | None,
         SurgicalMeasurements | None,
+        SurgicalScene | None,
     ],
 ] = {}
 _MPR_ORDER: list[str] = []
@@ -892,6 +871,7 @@ def put_mpr_arrays(
     confidence_cutoff: float | None = None,
     axial_diameters: dict[str, AxialDiameter | None] | None = None,
     surgical_measurements: SurgicalMeasurements | None = None,
+    surgical_scene: SurgicalScene | None = None,
 ) -> None:
     now = time.monotonic()
     expired = [
@@ -923,6 +903,12 @@ def put_mpr_arrays(
         confidence_cutoff,
         axial_diameters,
         surgical_measurements,
+        None if surgical_scene is None else SurgicalScene(
+            t1_volume=surgical_scene.t1_volume.astype(np.float16),
+            brain_mask=surgical_scene.brain_mask.astype(bool),
+            affine=surgical_scene.affine.astype(np.float64),
+            axial_diameters=surgical_scene.axial_diameters,
+        ),
     )
     _MPR_CREATED_AT[token] = now
     _MPR_ORDER.append(token)
@@ -934,6 +920,7 @@ def get_mpr_arrays(
     np.ndarray, np.ndarray, np.ndarray | None, float | None,
     dict[str, AxialDiameter | None] | None,
     SurgicalMeasurements | None,
+    SurgicalScene | None,
 ] | None:
     return _MPR_CACHE.get(token)
 
@@ -1461,10 +1448,17 @@ def _run_pipeline(input_source: str | dict,
 
     if progress_callback is not None:
         progress_callback("rendering")
+    surgical_scene = SurgicalScene(
+        t1_volume=t1_for_brain_mask,
+        brain_mask=brain_mask,
+        affine=metadata["t1"].affine,
+        axial_diameters=axial_diameters,
+    )
     plot_3d = _build_3d_plot(seg_analysis, scans.volumes["t2"],
                              None, show_classes=show_classes)
     surgical_plot = _build_surgical_planning_plot(
-        plot_3d, planning_series, surgical_measurements.closest_tumour_voxel
+        seg_analysis, surgical_scene, planning_series,
+        surgical_measurements.closest_tumour_voxel,
     )
     surgical_summary = _surgical_planning_markdown(
         volumes, confidence_map, planning_series, surgical_measurements)
@@ -1550,6 +1544,7 @@ def _run_pipeline(input_source: str | dict,
             confidence_cutoff=confidence_cutoff,
             axial_diameters=axial_diameters,
             surgical_measurements=surgical_measurements,
+            surgical_scene=surgical_scene,
         )
     _maybe_cleanup_workdir(workdir)
     return (plot_3d, plot_mpr, metrics_md, warn_md, report, downloads,

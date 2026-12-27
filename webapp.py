@@ -288,6 +288,7 @@ def create_app(backend: Any) -> FastAPI:
                 plan, _layers, surgical = build_preoperative_plan(
                     segmentation, layer_paths, str(plan_report),
                     measurements=mpr_arrays[5],
+                    scene=mpr_arrays[6],
                 )
                 planning = plan.markdown()
                 downloads = [*downloads, str(plan_report)]
@@ -425,7 +426,7 @@ def create_app(backend: Any) -> FastAPI:
             return Response(status_code=404)
         (
             scan_volume, pred_orig, confidence_map, confidence_cutoff,
-            axial_diameters, _surgical_measurements,
+            axial_diameters, _surgical_measurements, _surgical_scene,
         ) = arrays
 
         if axis == "axial":
