@@ -463,6 +463,8 @@ def create_app(backend: Any) -> FastAPI:
             confidence_slice=confidence_slice,
             confidence_cutoff=confidence_cutoff,
         )
+        if axis in ("sagittal", "coronal"):
+            overlay = overlay.transpose(1, 0, 2)
         image = PILImage.fromarray(overlay)
         if axis == "axial" and axial_diameters:
             draw = PILImageDraw.Draw(image)
@@ -475,16 +477,55 @@ def create_app(backend: Any) -> FastAPI:
                     fill=(103, 232, 249),
                     width=2,
                 )
-                midpoint = (
+                major_midpoint = (
                     (measurement.major_line[0][0]
                      + measurement.major_line[1][0]) / 2,
                     (measurement.major_line[0][1]
                      + measurement.major_line[1][1]) / 2,
                 )
+                major_dx = (
+                    measurement.major_line[1][0] - measurement.major_line[0][0]
+                )
+                major_dy = (
+                    measurement.major_line[1][1] - measurement.major_line[0][1]
+                )
+                major_length = np.hypot(major_dx, major_dy) or 1.0
+                perpendicular_midpoint = (
+                    (measurement.perpendicular_line[0][0]
+                     + measurement.perpendicular_line[1][0]) / 2,
+                    (measurement.perpendicular_line[0][1]
+                     + measurement.perpendicular_line[1][1]) / 2,
+                )
+                perpendicular_dx = (
+                    measurement.perpendicular_line[1][0]
+                    - measurement.perpendicular_line[0][0]
+                )
+                perpendicular_dy = (
+                    measurement.perpendicular_line[1][1]
+                    - measurement.perpendicular_line[0][1]
+                )
+                perpendicular_length = (
+                    np.hypot(perpendicular_dx, perpendicular_dy) or 1.0
+                )
                 draw.text(
-                    midpoint,
-                    (f"{measurement.max_diameter_mm:.1f} × "
-                     f"{measurement.perpendicular_diameter_mm:.1f} mm"),
+                    (
+                        major_midpoint[0] - 8 * major_dy / major_length,
+                        major_midpoint[1] + 8 * major_dx / major_length,
+                    ),
+                    f"{measurement.max_diameter_mm:.1f}",
+                    fill=(255, 255, 255),
+                    anchor="mm",
+                    stroke_width=2,
+                    stroke_fill=(0, 0, 0),
+                )
+                draw.text(
+                    (
+                        perpendicular_midpoint[0]
+                        + 8 * perpendicular_dy / perpendicular_length,
+                        perpendicular_midpoint[1]
+                        - 8 * perpendicular_dx / perpendicular_length,
+                    ),
+                    f"{measurement.perpendicular_diameter_mm:.1f} mm",
                     fill=(255, 255, 255),
                     anchor="mm",
                     stroke_width=2,

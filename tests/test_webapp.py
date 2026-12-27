@@ -311,8 +311,8 @@ def test_mpr_slice_returns_clamped_png_for_result_token(monkeypatch, tmp_path):
     scan_volume = backend.mpr_arrays[token][0]
     cases = [
         ("axial", scan_volume[:, :, 3], (3, 2)),
-        ("sagittal", scan_volume[1, :, :], (4, 3)),
-        ("coronal", scan_volume[:, 2, :], (4, 2)),
+        ("sagittal", scan_volume[1, :, :], (3, 4)),
+        ("coronal", scan_volume[:, 2, :], (2, 4)),
     ]
     for axis, expected_slice, expected_size in cases:
         response = client.get(
@@ -372,6 +372,21 @@ def test_mpr_slice_returns_clamped_png_for_result_token(monkeypatch, tmp_path):
         None,
         None,
     )
+    text_calls = []
+    real_draw = webapp.PILImageDraw.Draw
+
+    class _RecordingDraw:
+        def __init__(self, image):
+            self.draw = real_draw(image)
+
+        def line(self, *args, **kwargs):
+            self.draw.line(*args, **kwargs)
+
+        def text(self, xy, text, *args, **kwargs):
+            text_calls.append((xy, text))
+            self.draw.text(xy, text, *args, **kwargs)
+
+    monkeypatch.setattr(webapp.PILImageDraw, "Draw", _RecordingDraw)
     response = client.get(
         "/api/mpr_slice",
         params={"token": token, "axis": "axial", "i": 3},
@@ -381,6 +396,11 @@ def test_mpr_slice_returns_clamped_png_for_result_token(monkeypatch, tmp_path):
     assert response.status_code == 200
     assert np.any(np.all(pixels == (253, 224, 71), axis=-1))
     assert np.any(np.all(pixels == (103, 232, 249), axis=-1))
+    assert [text for _, text in text_calls] == ["80.0", "60.0 mm"]
+    assert np.allclose(
+        [position for position, _ in text_calls],
+        [(60.0, 58.0), (68.0, 50.0)],
+    )
 
     missing = client.get(
         "/api/mpr_slice",

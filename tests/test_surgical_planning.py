@@ -172,10 +172,14 @@ def test_corridor_figure_contains_planning_layers_annotations_and_orientation():
     assert all(trace.showlegend for trace in tumour_traces.values())
     assert {
         "Illustrative straight corridor", "Estimated T1-mask surface point",
-        "Corridor depth", "Midline plane", "Centroid to midline",
+        "Midline plane", "Centroid to midline",
     } <= set(names)
     assert "Axial diameter 14.0 mm" in names
     assert "Axial diameter 12.0 mm" in names
+    assert not {
+        "Corridor depth", "Midline distance",
+        "Axial diameter label 14.0 mm", "Axial diameter label 12.0 mm",
+    } & set(names)
     assert not any(name.startswith("Orientation ") for name in names)
     assert figure.layout.scene.xaxis.visible is False
     assert figure.layout.scene.yaxis.visible is False
@@ -194,13 +198,6 @@ def test_corridor_figure_contains_planning_layers_annotations_and_orientation():
     assert {annotation.text for annotation in annotations[1:]} == {
         "R", "L", "A", "P", "S", "I",
     }
-    assert all(
-        trace.textfont.size >= 16
-        for trace in figure.data
-        if trace.name in {"Corridor depth",
-                          "Axial diameter label 14.0 mm",
-                          "Axial diameter label 12.0 mm"}
-    )
     assert "not a surgical plan or a validated trajectory" in (
         figure.layout.annotations[0].text.replace("<br>", "")
     )

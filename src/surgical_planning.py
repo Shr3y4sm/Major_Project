@@ -351,7 +351,6 @@ def _planning_figure(
             entry_world = head_world[
                 int(np.argmin(np.linalg.norm(head_world - centroid_world, axis=1)))
             ]
-            corridor_depth_mm = float(np.linalg.norm(entry_world - centroid_world))
             fig.add_trace(go.Scatter3d(
                 x=[entry_world[0], centroid_world[0]],
                 y=[entry_world[1], centroid_world[1]],
@@ -367,14 +366,6 @@ def _planning_figure(
                 hovertemplate=(
                     "Nearest point on the estimated T1-mask surface<extra></extra>"
                 ),
-            ))
-            corridor_midpoint = (entry_world + centroid_world) / 2
-            fig.add_trace(go.Scatter3d(
-                x=[corridor_midpoint[0]], y=[corridor_midpoint[1]],
-                z=[corridor_midpoint[2] + 8.0], mode="text",
-                text=[f"Depth {corridor_depth_mm:.1f} mm"],
-                name="Corridor depth", showlegend=False,
-                textfont=dict(size=16, color="#F8FAFC"),
             ))
 
     brain_voxels = np.argwhere(brain_mask)
@@ -397,19 +388,12 @@ def _planning_figure(
             hoverinfo="skip",
         ))
         midline_point = np.array([midline_x, centroid_world[1], centroid_world[2]])
-        midline_distance = float(np.linalg.norm(centroid_world - midline_point))
         fig.add_trace(go.Scatter3d(
             x=[centroid_world[0], midline_point[0]],
             y=[centroid_world[1], midline_point[1]],
             z=[centroid_world[2], midline_point[2]],
             mode="lines", name="Centroid to midline",
             line=dict(color="#CBD5E1", width=2, dash="dash"),
-        ))
-        midpoint = (centroid_world + midline_point) / 2
-        fig.add_trace(go.Scatter3d(
-            x=[midpoint[0]], y=[midpoint[1]], z=[midpoint[2]],
-            mode="text", text=[f"Midline {midline_distance:.1f} mm"],
-            name="Midline distance", showlegend=False,
         ))
     if scene is not None:
         _add_diameter_annotations(fig, scene.axial_diameters, transform)
@@ -547,11 +531,11 @@ def _add_diameter_annotations(
     measurement = diameters.get("Total Whole Tumor")
     if measurement is None:
         return
-    for index, (line, label, color) in enumerate((
+    for line, label, color in (
         (measurement.major_line, measurement.max_diameter_mm, "#FDE047"),
         (measurement.perpendicular_line,
          measurement.perpendicular_diameter_mm, "#67E8F9"),
-    )):
+    ):
         voxels = np.array([
             [point[1], point[0], measurement.slice_index] for point in line
         ], dtype=float)
@@ -560,14 +544,6 @@ def _add_diameter_annotations(
             x=world[:, 0], y=world[:, 1], z=world[:, 2],
             mode="lines", line=dict(color=color, width=5),
             name=f"Axial diameter {label:.1f} mm",
-        ))
-        midpoint = world.mean(axis=0)
-        midpoint[2] += 6.0 if index == 0 else -6.0
-        fig.add_trace(go.Scatter3d(
-            x=[midpoint[0]], y=[midpoint[1]], z=[midpoint[2]],
-            mode="text", text=[f"{label:.1f} mm"],
-            name=f"Axial diameter label {label:.1f} mm", showlegend=False,
-            textfont=dict(size=16, color=color),
         ))
 
 
