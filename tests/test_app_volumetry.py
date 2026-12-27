@@ -292,6 +292,23 @@ def test_3d_plot_renders_enhancing_from_remapped_sidecar():
     print("PASS: test_3d_plot_renders_enhancing_from_remapped_sidecar")
 
 
+def test_3d_plot_renders_native_label_four_as_enhancing():
+    segmentation = np.zeros((10, 10, 10), dtype=np.int16)
+    segmentation[3:7, 3:7, 3:7] = 4
+
+    figure = app_mod._build_3d_plot(
+        segmentation, np.zeros_like(segmentation, dtype=np.float32),
+        show_classes=[1, 2, 3],
+    )
+
+    enhancing = [
+        trace for trace in figure.data if trace.name == "Enhancing Tumor"
+    ]
+    assert len(enhancing) == 1
+    assert enhancing[0].color == app_mod.CLASS_COLORS[3]
+    assert enhancing[0].showlegend
+
+
 def test_model_health_warning_detects_placeholder_output():
     """Single-class (non-background) prediction must raise a warning."""
     all_edema = np.full((8, 8, 8), 2, dtype=np.int16)

@@ -670,7 +670,10 @@ def _build_3d_plot(
     # contains at least one voxel — evaluates the boolean mask explicitly
     # with `.any()` (never `if mask:` on a NumPy array).
     for cls_id in class_ids:
-        mask = segmentation == cls_id
+        mask = (
+            np.isin(segmentation, (3, 4))
+            if cls_id == 3 else segmentation == cls_id
+        )
         if not mask.any():
             continue
         try:
