@@ -242,45 +242,105 @@ class BratsifyReport:
             head = "**Phase A (BraTS-ifier):** not applied."
             body = self.warnings or ["disabled or no-op"]
             return head + "\n\n" + "\n".join(f"- {w}" for w in body)
+        registrations = [
+            (mod, self.registration[mod])
+            for mod in MODALITY_ORDER
+            if mod in self.registration
+        ]
+        aligned_count = sum(
+            bool(info)
+            and bool(info.get("reference") or not info.get("skipped", False))
+            for _, info in registrations
+        )
+        moving_overlaps = [
+            float(info["overlap"])
+            for mod, info in registrations
+            if mod != self.reference and "overlap" in info
+        ]
+        if not moving_overlaps:
+            moving_overlaps = [
+                float(info["overlap"])
+                for _, info in registrations if "overlap" in info
+            ]
+        overlap_range = (
+            f"{min(moving_overlaps) * 100:.0f} to "
+            f"{max(moving_overlaps) * 100:.0f} percent"
+            if moving_overlaps else "unavailable"
+        )
+        reference_label = {
+            "t1": "T1", "t1ce": "T1ce", "t2": "T2", "flair": "FLAIR",
+        }.get(self.reference, self.reference)
+        sequence_count = len(MODALITY_ORDER)
+        sequence_count_text = {
+            4: "four",
+        }.get(sequence_count, str(sequence_count))
+        aligned_text = (
+            f"All {sequence_count_text} sequences"
+            if aligned_count == sequence_count
+            else f"{aligned_count} of {sequence_count} sequences"
+        )
+        verdict = (
+            f"{aligned_text} aligned to the {reference_label} grid; "
+            f"overlap {overlap_range}; {self.seconds:.1f} s."
+        )
+        failures: list[str] = []
+        for mod, info in registrations:
+            if mod == self.reference:
+                continue
+            shift_mm = float(info.get("shift_mm", 0.0))
+            overlap = info.get("overlap")
+            issues = []
+            if shift_mm > 2.0:
+                issues.append(f"shift {shift_mm:.1f} mm (over 2 mm)")
+            if overlap is not None and float(overlap) < 0.85:
+                issues.append(
+                    f"overlap {float(overlap) * 100:.0f} percent (below 85 percent)"
+                )
+            if issues:
+                failures.append(f"{mod.upper()}: {', '.join(issues)}")
+        if failures:
+            verdict += f" Warning: {'; '.join(failures)}."
+
         lines = [
-            "**Phase A (BraTS-ifier): applied**",
-            f"- Reference grid: `{self.reference}` -> "
+            verdict,
+            "",
+            "<details><summary>Registration detail</summary>",
+            "",
+            f"Reference grid: {self.reference} -> "
             f"{tuple(self.final_shape or ())} @ "
             f"{tuple(round(float(s), 3) for s in (self.final_spacing or ()))} mm",
-            f"- Runtime: {self.seconds:.1f}s",
+            "",
+            "Per-sequence registration:",
         ]
-        for mod in MODALITY_ORDER:
-            reg = self.registration.get(mod, {})
-            if not reg:
-                continue
-            if reg.get("skipped"):
-                lines.append(f"- `{mod}`: alignment skipped ({reg.get('reason')})")
-            elif mod == self.reference:
-                lines.append(f"- `{mod}`: reference")
-            else:
-                lines.append(
-                    f"- `{mod}`: shift {reg.get('shift_mm', 0.0):.1f} mm, "
-                    f"grad-NCC {reg.get('ncc_after', 0.0):.3f}, "
-                    f"overlap {100 * reg.get('overlap', 0.0):.0f}%"
+        for mod, info in registrations:
+            lines.append(
+                f"{mod}: shift {float(info.get('shift_mm', 0.0)):.1f} mm, "
+                f"grad-NCC {float(info.get('ncc_after', 0.0)):.3f}, "
+                f"overlap {100 * float(info.get('overlap', 0.0)):.0f}%"
+                + (
+                    f" (alignment skipped: {info.get('reason', 'not applied')})"
+                    if info.get("skipped") else ""
                 )
+            )
+            lines.append("")
         n4_msgs = []
         for mod, info in self.n4.items():
             if not info.get("available"):
-                n4_msgs.append(f"`{mod}`: SimpleITK missing")
+                n4_msgs.append(f"{mod}: SimpleITK missing")
             elif info.get("reverted"):
-                n4_msgs.append(f"`{mod}`: reverted ({info.get('reason')})")
+                n4_msgs.append(f"{mod}: reverted ({info.get('reason')})")
             elif info.get("applied"):
                 n4_msgs.append(
-                    f"`{mod}`: field p1/p99 "
+                    f"{mod}: field p1/p99 "
                     f"[{info['field_p1']:.2f}, {info['field_p99']:.2f}]"
                 )
             elif info.get("skipped"):
-                n4_msgs.append(f"`{mod}`: skipped ({info.get('reason')})")
+                n4_msgs.append(f"{mod}: skipped ({info.get('reason')})")
         if n4_msgs:
-            lines.append("- N4 bias field: " + "; ".join(n4_msgs))
+            lines.extend(["", "N4 bias field: " + "; ".join(n4_msgs)])
         if self.warnings:
-            lines.append("- Warnings:")
-            lines += [f"    - {w}" for w in self.warnings]
+            lines.extend(["", "Preprocessing notes: " + "; ".join(self.warnings)])
+        lines.extend(["", "</details>"])
         return "\n".join(lines)
 
     def to_json(self) -> str:

@@ -11,6 +11,7 @@ import numpy as np
 
 from src.bratsify import (
     BratsifyConfig,
+    BratsifyReport,
     apply_shift,
     bratsify_scans,
     estimate_shift,
@@ -493,9 +494,71 @@ def test_report_markdown_is_informative():
     _, rep = bratsify_scans(scans, BratsifyConfig(n4=False,
                                                   brats_canvas=(48, 48, 40)))
     md = rep.to_markdown()
-    assert "Phase A" in md
+    assert md.startswith("All four sequences aligned to the T1ce grid")
     assert "t1ce" in md
+    assert "<summary>Registration detail</summary>" in md
     assert rep.to_json().startswith("{")
+
+
+def test_report_markdown_summarizes_alignment_and_collapses_detail():
+    report = BratsifyReport(
+        applied=True,
+        reference="t1ce",
+        registration={
+            "t1": {"shift_mm": 2.0, "ncc_after": 0.912, "overlap": 0.85},
+            "t1ce": {
+                "reference": True, "shift_mm": 0.0, "ncc_after": 1.0,
+                "overlap": 1.0,
+            },
+            "t2": {"shift_mm": 1.2, "ncc_after": 0.943, "overlap": 0.95},
+            "flair": {"shift_mm": 0.8, "ncc_after": 0.891, "overlap": 0.92},
+        },
+        n4={
+            "t1": {
+                "available": True, "applied": True,
+                "field_p1": 0.55, "field_p99": 0.87,
+            },
+        },
+        seconds=11.6,
+        final_shape=(240, 240, 155),
+        final_spacing=(1.0, 1.0, 1.0),
+    )
+
+    summary = report.to_markdown()
+    verdict, detail = summary.split(
+        "<details><summary>Registration detail</summary>", maxsplit=1
+    )
+
+    assert verdict.strip() == (
+        "All four sequences aligned to the T1ce grid; "
+        "overlap 85 to 95 percent; 11.6 s."
+    )
+    assert "Warning" not in verdict
+    assert "grad-NCC" not in verdict
+    assert "shift 2.0 mm, grad-NCC 0.912, overlap 85%" in detail
+    assert "shift 0.0 mm, grad-NCC 1.000, overlap 100%" in detail
+    assert "field p1/p99 [0.55, 0.87]" in detail
+    assert "</details>" in detail
+
+
+def test_report_markdown_surfaces_registration_threshold_warnings():
+    report = BratsifyReport(
+        applied=True,
+        registration={
+            "t1": {"shift_mm": 0.0, "overlap": 0.96},
+            "t1ce": {
+                "reference": True, "shift_mm": 0.0, "overlap": 1.0,
+            },
+            "t2": {"shift_mm": 2.1, "overlap": 0.90},
+            "flair": {"shift_mm": 0.0, "overlap": 0.84},
+        },
+    )
+
+    verdict = report.to_markdown().splitlines()[0]
+
+    assert "All four sequences aligned to the T1ce grid" in verdict
+    assert "Warning: T2: shift 2.1 mm (over 2 mm)" in verdict
+    assert "FLAIR: overlap 84 percent (below 85 percent)" in verdict
 
 
 # ---------------------------------------------------------------------------

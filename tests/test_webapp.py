@@ -165,6 +165,18 @@ def test_page_includes_analysis_progress_bar_and_result_skeleton(monkeypatch, tm
     )
 
 
+def test_page_renders_registration_details_as_a_collapsed_disclosure(
+    monkeypatch, tmp_path,
+):
+    client, _, _ = _client(monkeypatch, tmp_path)
+
+    page = client.get("/").text
+
+    assert 'class="registration-detail"' in page
+    assert "if(x==='</details>')" in page
+    assert "l[i]!=='</details>'" in page
+
+
 def _wait_for_job(client: TestClient, token: str) -> dict:
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
